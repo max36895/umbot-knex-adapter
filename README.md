@@ -25,7 +25,7 @@ core framework with unnecessary SQL dependencies.
 ## 📋 Requirements
 
 - Node.js `>= 20.19.0`
-- `umbot >= 3.1.0` (peer dependency)
+- `umbot >= 3.1.4` (peer dependency; from this version umbot asks the adapter to create its tables)
 - `knex ^3.1.0` (peer dependency) + a driver for your database
 
 ## 📦 Installation
@@ -97,8 +97,9 @@ new KnexAdapter({
 | ------------------------ | ------- | ------- | -------------------------------------------------------------------------------- |
 | client                   | string  | 'pg'    | The database driver (`pg`, `mysql2`, `better-sqlite3`, `mssql`).                 |
 | port                     | number  | Auto    | Database port. Auto-detected from the client if omitted. Ignored for SQLite.     |
-| pool.min                 | number  | 2       | Minimum number of connections in the pool.                                       |
-| pool.max                 | number  | 10      | Maximum number of connections in the pool.                                       |
+| pool.min                 | number  | 2       | Minimum number of connections in the pool (SQLite: 1).                           |
+| pool.max                 | number  | 10      | Maximum number of connections in the pool (SQLite: 1).                           |
+| ensureSchema             | boolean | true    | Create the built-in tables and missing columns after connecting (see Schema).    |
 | acquireConnectionTimeout | number  | 5000    | Timeout (ms) for acquiring a connection from the pool.                           |
 | debug                    | boolean | false   | If true, logs all executed SQL queries to the console.                           |
 | connection               | object  | {}      | Extra driver-specific connection parameters (merged into the Knex `connection`). |
@@ -142,6 +143,7 @@ import { Bot, UsersData } from 'umbot';
 bot.addCommand('progress', ['прогресс'], async (_text, ctx) => {
     const userData = new UsersData(ctx.appContext);
     userData.userId = ctx.userId;
+    userData.platform = ctx.appType as string; // the record key is userId + platform
 
     if (await userData.getOne()) {
         ctx.text = `Прогресс: ${(userData.data as { progress?: number })?.progress ?? 0}%`;
@@ -178,28 +180,61 @@ const db = (ctx.appContext.database.databaseInfo as IKnexDbInfo).connection;
 
 ## 📐 Schema
 
-The adapter does not create tables — bring your own migrations. Minimal schema for the built-in models:
+You do not need to create tables by hand. After connecting, umbot calls `ensureSchema()` before the first query,
+and the adapter creates whatever is missing:
+
+| Table         | Primary key          | Index                             |
+| ------------- | -------------------- | --------------------------------- |
+| `UsersData`   | `(userId, platform)` | —                                 |
+| `ImageTokens` | `imageToken`         | `umbot_ImageTokens_platform_path` |
+| `SoundTokens` | `soundToken`         | `umbot_SoundTokens_platform_path` |
+
+The key of `UsersData` is `userId` **plus** `platform`: a Telegram user 42 and a VK user 42 are different people.
+
+If a table already exists, only the missing columns are added — the primary key and indexes are left as they are, so
+your migrations stay in control. Set `options.ensureSchema: false` if migrations own the schema or the database user
+has no DDL rights; then create the tables yourself:
 
 ```ts
 await knex.schema.createTable('UsersData', (t) => {
-    t.string('userId', 250).primary();
+    t.string('userId', 250).notNullable();
+    t.string('platform').notNullable();
     t.text('meta');
     t.text('data');
-    t.string('platform');
+    t.primary(['userId', 'platform']);
 });
 
-await knex.schema.createTable('ImageTokens', (t) => {
-    t.string('imageToken', 150).primary();
-    t.string('path', 150);
-    t.string('platform');
-});
-
-await knex.schema.createTable('SoundTokens', (t) => {
-    t.string('soundToken', 150).primary();
-    t.string('path', 150);
-    t.string('platform');
-});
+for (const table of ['ImageTokens', 'SoundTokens']) {
+    const key = table === 'ImageTokens' ? 'imageToken' : 'soundToken';
+    await knex.schema.createTable(table, (t) => {
+        t.string(key, 150).primary();
+        t.string('path', 150);
+        t.string('platform');
+        t.index(['platform', 'path'], `umbot_${table}_platform_path`);
+    });
+}
 ```
+
+### Upgrading from 1.0.x
+
+The schema in the previous README made `userId` the only primary key of `UsersData`. With such a table the second
+platform's user with the same id is never saved (the insert hits the key). `ensureSchema` does not change existing
+keys — migrate the table once:
+
+```sql
+-- PostgreSQL
+UPDATE "UsersData" SET "platform" = 'unknown' WHERE "platform" IS NULL;
+ALTER TABLE "UsersData" ALTER COLUMN "platform" SET NOT NULL;
+ALTER TABLE "UsersData" DROP CONSTRAINT "UsersData_pkey";
+ALTER TABLE "UsersData" ADD PRIMARY KEY ("userId", "platform");
+
+-- MySQL / MariaDB
+UPDATE UsersData SET platform = 'unknown' WHERE platform IS NULL;
+ALTER TABLE UsersData MODIFY platform VARCHAR(255) NOT NULL, DROP PRIMARY KEY, ADD PRIMARY KEY (userId, platform);
+```
+
+SQLite cannot change a primary key in place: rename the old table, let `ensureSchema` create a new one on the next
+start and copy the rows over.
 
 ## ⚠️ Limitations
 

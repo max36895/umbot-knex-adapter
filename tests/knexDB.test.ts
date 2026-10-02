@@ -1,5 +1,5 @@
 import { KnexAdapter } from './../src';
-import { AppContext, IQuery, UsersData } from 'umbot';
+import { AppContext, DB_TABLES_SCHEMA, IQuery, UsersData } from 'umbot';
 import type { Knex } from 'knex';
 
 const emptyQuery = (tableName: string, primaryKeyName: string | null = 'id'): IQuery => ({
@@ -80,6 +80,21 @@ describe('KnexAdapter', () => {
             const config = (mockAppContext.database.databaseInfo as { config?: Knex.Config })
                 .config;
             expect((config?.connection as { filename: string }).filename).toBe(':memory:');
+        });
+
+        it('SQLite по умолчанию работает через одно соединение, свой пул сохраняется', async () => {
+            const poolOf = (): Knex.Config['pool'] =>
+                (mockAppContext.database.databaseInfo as { config?: Knex.Config }).config?.pool;
+            adapter.init(mockAppContext);
+            await adapter.connect();
+            expect(poolOf()).toEqual({ min: 1, max: 1 });
+
+            mockAppContext.appConfig.db!.options = {
+                client: 'better-sqlite3',
+                pool: { min: 0, max: 3 },
+            };
+            await adapter.connect();
+            expect(poolOf()).toEqual({ min: 0, max: 3 });
         });
     });
 
@@ -352,16 +367,16 @@ describe('KnexAdapter', () => {
         beforeEach(async () => {
             adapter.init(mockAppContext);
             await adapter.connect();
-            await getDb().schema.createTable('UsersData', (table) => {
-                table.string('userId').primary();
-                table.text('meta');
-                table.text('data');
-                table.string('platform');
-            });
+            expect(await adapter.ensureSchema(DB_TABLES_SCHEMA)).toBe(true);
         });
 
         it('whereOne должен наполнить state модели полями записи', async () => {
-            await getDb()('UsersData').insert({ userId: 'u1', meta: '{}', data: '{"a":1}' });
+            await getDb()('UsersData').insert({
+                userId: 'u1',
+                platform: 'unknown',
+                meta: '{}',
+                data: '{"a":1}',
+            });
 
             const model = new UsersData(mockAppContext);
             expect(await model.whereOne({ userId: 'u1' })).toBe(true);
@@ -384,6 +399,108 @@ describe('KnexAdapter', () => {
             const rows = await getDb()('UsersData').where({ userId: 'u2' });
             expect(rows).toHaveLength(1);
             expect(rows[0].data).toBe('{"progress":2}');
+        });
+    });
+
+    describe('ensureSchema', () => {
+        const indexNames = async (table: string): Promise<string[]> => {
+            const rows: { name: string }[] = await getDb().raw(`PRAGMA index_list('${table}')`);
+            return rows.map((row) => row.name);
+        };
+
+        beforeEach(async () => {
+            adapter.init(mockAppContext);
+            await adapter.connect();
+        });
+
+        it('создаёт встроенные таблицы с колонками из схемы umbot', async () => {
+            expect(await adapter.ensureSchema(DB_TABLES_SCHEMA)).toBe(true);
+            for (const table of DB_TABLES_SCHEMA) {
+                const columns = await getDb()(table.tableName).columnInfo();
+                expect(Object.keys(columns).sort()).toEqual(Object.keys(table.fields).sort());
+            }
+        });
+
+        it('ключ UsersData — userId + platform: один userId на двух платформах хранится отдельно', async () => {
+            await adapter.ensureSchema(DB_TABLES_SCHEMA);
+            for (const platform of ['telegram', 'vk']) {
+                const model = new UsersData(mockAppContext);
+                model.userId = '42';
+                model.platform = platform;
+                model.data = { from: platform };
+                expect(await model.save(true)).toBe(true);
+            }
+            const rows = await getDb()('UsersData').where({ userId: '42' }).orderBy('platform');
+            expect(rows.map((row) => row.data)).toEqual(['{"from":"telegram"}', '{"from":"vk"}']);
+
+            const duplicate = emptyQuery('UsersData', 'userId');
+            duplicate.data = { userId: '42', platform: 'vk' };
+            expect(await adapter.insert(duplicate)).toBe(false);
+        });
+
+        it('создаёт индекс поиска токенов, но не дублирует ключ индексом', async () => {
+            await adapter.ensureSchema(DB_TABLES_SCHEMA);
+            expect(await indexNames('ImageTokens')).toContain('umbot_ImageTokens_platform_path');
+            expect(await indexNames('SoundTokens')).toContain('umbot_SoundTokens_platform_path');
+            expect(await indexNames('UsersData')).not.toContain('umbot_UsersData_userId_platform');
+        });
+
+        it('повторный вызов ничего не ломает и сохраняет данные', async () => {
+            await adapter.ensureSchema(DB_TABLES_SCHEMA);
+            await getDb()('ImageTokens').insert({
+                imageToken: 't1',
+                path: '/a.png',
+                platform: 'vk',
+            });
+            expect(await adapter.ensureSchema(DB_TABLES_SCHEMA)).toBe(true);
+            expect(await getDb()('ImageTokens').count({ cnt: '*' })).toEqual([{ cnt: 1 }]);
+        });
+
+        it('в существующую таблицу добавляет недостающие колонки, не трогая данные', async () => {
+            await getDb().schema.createTable('UsersData', (table) => {
+                table.string('userId').primary();
+                table.text('data');
+            });
+            await getDb()('UsersData').insert({ userId: 'old', data: 'keep' });
+
+            expect(await adapter.ensureSchema(DB_TABLES_SCHEMA)).toBe(true);
+            const columns = await getDb()('UsersData').columnInfo();
+            expect(Object.keys(columns).sort()).toEqual(['data', 'meta', 'platform', 'userId']);
+            expect(await getDb()('UsersData').where({ userId: 'old' }).first()).toMatchObject({
+                data: 'keep',
+            });
+        });
+
+        it('options.ensureSchema: false — таблицы не создаются', async () => {
+            mockAppContext.appConfig.db!.options = {
+                client: 'better-sqlite3',
+                ensureSchema: false,
+            };
+            expect(await adapter.ensureSchema(DB_TABLES_SCHEMA)).toBe(true);
+            expect(await getDb().schema.hasTable('UsersData')).toBe(false);
+        });
+
+        it('пустой список таблиц — true без запросов', async () => {
+            expect(await adapter.ensureSchema([])).toBe(true);
+        });
+
+        it('без подключения и при ошибке DDL возвращает false и пишет в лог', async () => {
+            const db = getDb();
+            (adapter as unknown as { db?: unknown }).db = undefined;
+            expect(await adapter.ensureSchema(DB_TABLES_SCHEMA)).toBe(false);
+
+            (adapter as unknown as { db?: unknown }).db = {
+                schema: {
+                    hasTable: (): Promise<boolean> =>
+                        Promise.reject(new Error('permission denied')),
+                },
+            };
+            expect(await adapter.ensureSchema(DB_TABLES_SCHEMA)).toBe(false);
+            expect(mockAppContext.logError).toHaveBeenCalledWith(
+                'Knex: ensureSchema: не удалось подготовить таблицы',
+                expect.objectContaining({ error: expect.any(Error) }),
+            );
+            (adapter as unknown as { db?: unknown }).db = db;
         });
     });
 

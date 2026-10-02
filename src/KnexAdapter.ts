@@ -8,6 +8,7 @@ import {
     AppContext,
     IDatabaseInfo,
     IAppDB,
+    IDbTableSchema,
 } from 'umbot';
 import knex, { Knex } from 'knex';
 
@@ -57,6 +58,11 @@ export interface IKnexOptions {
      * ТЗ внешних адаптеров требует ограниченных таймаутов у всех обращений к БД.
      */
     acquireConnectionTimeout?: number;
+    /**
+     * Создавать недостающие таблицы встроенных моделей и колонки после подключения (по умолчанию true).
+     * Выключите, если схему ведут миграции, а у пользователя БД нет прав на DDL.
+     */
+    ensureSchema?: boolean;
 }
 
 /**
@@ -199,6 +205,12 @@ export class KnexAdapter extends BaseDbAdapter<IKnexDbInfo> {
                 ...(customOptions.connection || {}),
             };
             config.useNullAsDefault = true;
+            // Одно соединение, как по умолчанию в Knex: у ':memory:' каждое соединение — отдельная
+            // пустая база, и таблица из ensureSchema была бы не видна запросам на другом соединении
+            config.pool = {
+                min: customOptions.pool?.min ?? 1,
+                max: customOptions.pool?.max ?? 1,
+            };
         }
 
         return config;
@@ -501,6 +513,79 @@ export class KnexAdapter extends BaseDbAdapter<IKnexDbInfo> {
 
     public async query(callback: TQueryCb<Knex, Knex>): Promise<unknown | IModelRes> {
         return this._query(callback);
+    }
+
+    /**
+     * Создаёт недостающие таблицы встроенных моделей umbot и добавляет недостающие колонки.
+     *
+     * Ядро umbot (с 3.1.4) вызывает метод после каждого успешного `connect()`, до первого
+     * запроса к базе. Новая таблица получает первичный ключ `primaryKeyName` + `uniqueKeys`
+     * (у `UsersData` — `userId` + `platform`) и индексы из описания. В существующей таблице
+     * меняются только колонки: ключ и индексы не трогаются, чтобы не ломать схему миграций.
+     *
+     * @param tables Описание таблиц (`DB_TABLES_SCHEMA`)
+     * @returns true, если таблицы готовы; false — ошибка записана в лог
+     */
+    public async ensureSchema(tables: readonly IDbTableSchema[]): Promise<boolean> {
+        const options = (this._appContext.appConfig.db?.options ?? {}) as IKnexOptions;
+        if (options.ensureSchema === false || !tables.length) {
+            return true;
+        }
+        if (!this.db) {
+            this._saveLog('ensureSchema: нет подключения к базе данных');
+            return false;
+        }
+        try {
+            for (const table of tables) {
+                await this.#prepareTable(this.db, table);
+            }
+            return true;
+        } catch (error) {
+            this._saveLog('ensureSchema: не удалось подготовить таблицы', error as Error);
+            return false;
+        }
+    }
+
+    /**
+     * Создаёт таблицу или добавляет в существующую недостающие колонки.
+     * @param db Инстанс Knex
+     * @param table Описание таблицы
+     */
+    async #prepareTable(db: Knex, table: IDbTableSchema): Promise<void> {
+        const key = [table.primaryKeyName, ...table.uniqueKeys];
+        const addColumn = (builder: Knex.CreateTableBuilder, name: string): Knex.ColumnBuilder => {
+            const field = table.fields[name];
+            return field?.type === 'text'
+                ? builder.text(name)
+                : builder.string(name, field?.maxLength ?? 255);
+        };
+        if (!(await db.schema.hasTable(table.tableName))) {
+            await db.schema.createTable(table.tableName, (builder) => {
+                for (const name of Object.keys(table.fields)) {
+                    const column = addColumn(builder, name);
+                    if (key.includes(name)) {
+                        column.notNullable();
+                    }
+                }
+                builder.primary(key);
+                for (const fields of table.indexes) {
+                    // Индекс по началу первичного ключа дублировал бы сам ключ
+                    if (!fields.every((field, i) => key[i] === field)) {
+                        builder.index([...fields], `umbot_${table.tableName}_${fields.join('_')}`);
+                    }
+                }
+            });
+            return;
+        }
+        const existing = await db(table.tableName).columnInfo();
+        const missing = Object.keys(table.fields).filter((name) => !(name in existing));
+        if (missing.length) {
+            await db.schema.alterTable(table.tableName, (builder) => {
+                for (const name of missing) {
+                    addColumn(builder, name);
+                }
+            });
+        }
     }
 
     public async isConnected(): Promise<boolean> {

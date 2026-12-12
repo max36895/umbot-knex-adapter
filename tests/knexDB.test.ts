@@ -1,5 +1,6 @@
 import { KnexAdapter } from './../src';
-import { AppContext, DB_TABLES_SCHEMA, IQuery, UsersData } from 'umbot';
+import { AppContext, DB_TABLES_SCHEMA, IDbTableSchema, IQuery, UsersData } from 'umbot';
+import { DbMessageHistoryStore, MESSAGE_HISTORY_TABLE } from 'umbot/extPlugins';
 import type { Knex } from 'knex';
 
 const emptyQuery = (tableName: string, primaryKeyName: string | null = 'id'): IQuery => ({
@@ -400,6 +401,24 @@ describe('KnexAdapter', () => {
             expect(rows).toHaveLength(1);
             expect(rows[0].data).toBe('{"progress":2}');
         });
+
+        it('DbMessageHistoryStore создаёт MessageHistory и работает через неё', async () => {
+            const store = new DbMessageHistoryStore(mockAppContext);
+            const scope = { platform: 'telegram', conversationKey: '42' };
+            await store.append(scope, [
+                { id: 'm1', role: 'user', text: 'привет', at: 1000 },
+                { id: 'm2', role: 'assistant', text: 'ответ', at: 2000 },
+            ]);
+
+            const page = await store.list(scope);
+            expect(page.messages.map((message) => message.text)).toEqual(['привет', 'ответ']);
+            expect(await store.delete(scope, 'm1')).toBe(true);
+            expect((await store.list(scope)).messages.map((message) => message.id)).toEqual(['m2']);
+            // Другая платформа/разговор не видит чужие записи
+            expect((await store.list({ platform: 'vk', conversationKey: '42' })).messages).toEqual(
+                [],
+            );
+        });
     });
 
     describe('ensureSchema', () => {
@@ -454,6 +473,96 @@ describe('KnexAdapter', () => {
             });
             expect(await adapter.ensureSchema(DB_TABLES_SCHEMA)).toBe(true);
             expect(await getDb()('ImageTokens').count({ cnt: '*' })).toEqual([{ cnt: 1 }]);
+        });
+
+        it('лениво создаёт таблицу MessageHistory истории сообщений umbot 3.2', async () => {
+            expect(await adapter.ensureSchema([MESSAGE_HISTORY_TABLE])).toBe(true);
+            const columns = await getDb()('MessageHistory').columnInfo();
+            expect(Object.keys(columns).sort()).toEqual(
+                Object.keys(MESSAGE_HISTORY_TABLE.fields).sort(),
+            );
+            expect(await indexNames('MessageHistory')).toContain(
+                'umbot_MessageHistory_platform_conversationId_at',
+            );
+            await getDb()('MessageHistory').insert({
+                id: 'h1',
+                platform: 'telegram',
+                conversationId: '42',
+                role: 'user',
+                text: 'привет',
+                at: new Date().toISOString(),
+                eventType: 'message',
+                messageId: '1',
+                payload: '{}',
+            });
+            expect(await getDb()('MessageHistory').count({ cnt: '*' })).toEqual([{ cnt: 1 }]);
+        });
+
+        it('повторный вызов с подмножеством таблиц не ломает подготовленные ранее', async () => {
+            await adapter.ensureSchema(DB_TABLES_SCHEMA);
+            expect(await adapter.ensureSchema([MESSAGE_HISTORY_TABLE])).toBe(true);
+            expect(await getDb().schema.hasTable('DocumentTokens')).toBe(true);
+            expect(await getDb().schema.hasTable('MessageHistory')).toBe(true);
+        });
+
+        it('удаляет строки DocumentTokens с истёкшим expiresAt при подготовке схемы', async () => {
+            await adapter.ensureSchema(DB_TABLES_SCHEMA);
+            await getDb()('DocumentTokens').insert([
+                {
+                    id: 'expired',
+                    token: 'old-token',
+                    expiresAt: new Date(Date.now() - 1000).toISOString(),
+                },
+                {
+                    id: 'alive',
+                    token: 'fresh-token',
+                    expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+                },
+            ]);
+
+            expect(await adapter.ensureSchema(DB_TABLES_SCHEMA)).toBe(true);
+            const rows: { id: string }[] = await getDb()('DocumentTokens').select('id');
+            expect(rows.map((row) => row.id)).toEqual(['alive']);
+        });
+
+        it('ttl.seconds учитывает задержку после значения поля', async () => {
+            const table: IDbTableSchema = {
+                tableName: 'Expiring',
+                primaryKeyName: 'id',
+                uniqueKeys: [],
+                fields: {
+                    id: { type: 'string', maxLength: 20 },
+                    createdAt: { type: 'string', maxLength: 40 },
+                },
+                indexes: [],
+                ttl: { field: 'createdAt', seconds: 60 },
+            };
+            await adapter.ensureSchema([table]);
+            await getDb()('Expiring').insert([
+                { id: 'old', createdAt: new Date(Date.now() - 120_000).toISOString() },
+                { id: 'recent', createdAt: new Date(Date.now() - 30_000).toISOString() },
+            ]);
+
+            expect(await adapter.ensureSchema([table])).toBe(true);
+            const rows: { id: string }[] = await getDb()('Expiring').select('id');
+            expect(rows.map((row) => row.id)).toEqual(['recent']);
+        });
+
+        it('сбой очистки TTL не отменяет подготовку схемы', async () => {
+            const table: IDbTableSchema = {
+                tableName: 'BadTtl',
+                primaryKeyName: 'id',
+                uniqueKeys: [],
+                fields: { id: { type: 'string', maxLength: 20 } },
+                indexes: [],
+                ttl: { field: 'missing', seconds: 0 },
+            };
+
+            expect(await adapter.ensureSchema([table])).toBe(true);
+            expect(mockAppContext.logError).toHaveBeenCalledWith(
+                'Knex: ensureSchema: не удалось удалить устаревшие строки таблицы "BadTtl"',
+                expect.objectContaining({ error: expect.any(Error) }),
+            );
         });
 
         it('в существующую таблицу добавляет недостающие колонки, не трогая данные', async () => {

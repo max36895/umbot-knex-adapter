@@ -538,11 +538,36 @@ export class KnexAdapter extends BaseDbAdapter<IKnexDbInfo> {
         try {
             for (const table of tables) {
                 await this.#prepareTable(this.db, table);
+                await this.#cleanupExpired(table);
             }
             return true;
         } catch (error) {
             this._saveLog('ensureSchema: не удалось подготовить таблицы', error as Error);
             return false;
+        }
+    }
+
+    /**
+     * Удаляет строки, срок которых истёк по `table.ttl`.
+     *
+     * SQL-базы не умеют TTL-индекс как MongoDB, поэтому очистка выполняется при
+     * подготовке схемы (после подключения). Поле-время встроенных таблиц хранит
+     * ISO-строку: лексикографическое сравнение для неё совпадает с хронологическим.
+     * Сбой очистки не отменяет подготовку схемы — это обслуживание, а не DDL.
+     * @param table Описание таблицы со сроком жизни записей
+     */
+    async #cleanupExpired(table: IDbTableSchema): Promise<void> {
+        if (!table.ttl || !this.db) {
+            return;
+        }
+        try {
+            const cutoff = new Date(Date.now() - table.ttl.seconds * 1000).toISOString();
+            await this.db(table.tableName).where(table.ttl.field, '<', cutoff).del();
+        } catch (error) {
+            this._saveLog(
+                `ensureSchema: не удалось удалить устаревшие строки таблицы "${table.tableName}"`,
+                error as Error,
+            );
         }
     }
 

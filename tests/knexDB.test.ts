@@ -30,6 +30,11 @@ describe('KnexAdapter', () => {
                 },
             },
             database: { databaseInfo: {} },
+            databaseLifecycle: {
+                register: jest.fn(),
+                detach: jest.fn(),
+                close: jest.fn(),
+            },
             log: jest.fn(),
             logError: jest.fn(),
         } as unknown as AppContext;
@@ -122,6 +127,26 @@ describe('KnexAdapter', () => {
 
         it('_insert должен вернуть false, если данных нет', async () => {
             expect(await adapter._insert(emptyQuery('users'))).toBe(false);
+        });
+
+        it('_insert при дубликате ключа возвращает false и не перезаписывает запись', async () => {
+            await getDb()('users').insert({ id: 1, name: 'First' });
+            expect(
+                await adapter._insert({ ...emptyQuery('users'), data: { id: 1, name: 'Second' } }),
+            ).toBe(false);
+            expect(await getDb()('users').where({ id: 1 }).first()).toMatchObject({
+                name: 'First',
+            });
+        });
+
+        it('сбой вставки не вызывает повторное чтение (insertFailed)', async () => {
+            const selectSpy = jest.spyOn(adapter, '_select');
+            const res = await adapter.save(
+                { ...emptyQuery('missing_table'), query: { id: 1 }, data: { id: 1 } },
+                true,
+            );
+            expect(res).toBe(false);
+            expect(selectSpy).not.toHaveBeenCalled();
         });
 
         it('_insert не должен падать на полях со значением undefined', async () => {
@@ -589,8 +614,122 @@ describe('KnexAdapter', () => {
             expect(await getDb().schema.hasTable('UsersData')).toBe(false);
         });
 
+        it('параллельный старт: таблицу уже создал другой инстанс', async () => {
+            const realDb = getDb();
+            const table: IDbTableSchema = {
+                tableName: 'RaceTable',
+                primaryKeyName: 'id',
+                uniqueKeys: [],
+                fields: { id: { type: 'string', maxLength: 20 } },
+                indexes: [],
+            };
+            const fakeDb = Object.assign(
+                (): { columnInfo: () => Promise<Record<string, unknown>> } => ({
+                    columnInfo: async () => ({ id: {} }),
+                }),
+                {
+                    schema: {
+                        hasTable: jest.fn<Promise<boolean>, [string]>().mockResolvedValue(false),
+                        createTable: jest.fn().mockRejectedValue(new Error('table already exists')),
+                    },
+                },
+            );
+            (adapter as unknown as { db?: unknown }).db = fakeDb;
+            try {
+                expect(await adapter.ensureSchema([table])).toBe(true);
+                expect(fakeDb.schema.createTable).toHaveBeenCalled();
+            } finally {
+                (adapter as unknown as { db?: unknown }).db = realDb;
+            }
+        });
+
+        it('ошибка создания таблицы не принимается за параллельный старт', async () => {
+            const realDb = getDb();
+            const table: IDbTableSchema = {
+                tableName: 'BrokenTable',
+                primaryKeyName: 'id',
+                uniqueKeys: [],
+                fields: { id: { type: 'string', maxLength: 20 } },
+                indexes: [],
+            };
+            const fakeDb = Object.assign(
+                (): { columnInfo: () => Promise<Record<string, unknown>> } => ({
+                    columnInfo: async () => ({}),
+                }),
+                {
+                    schema: {
+                        hasTable: jest.fn().mockResolvedValue(false),
+                        createTable: jest.fn().mockRejectedValue(new Error('permission denied')),
+                    },
+                },
+            );
+            (adapter as unknown as { db?: unknown }).db = fakeDb;
+            try {
+                expect(await adapter.ensureSchema([table])).toBe(false);
+                expect(mockAppContext.logError).toHaveBeenCalledWith(
+                    'Knex: ensureSchema: не удалось подготовить таблицы',
+                    expect.objectContaining({ error: expect.any(Error) }),
+                );
+            } finally {
+                (adapter as unknown as { db?: unknown }).db = realDb;
+            }
+        });
+
+        it('параллельный старт: колонки уже добавил другой инстанс', async () => {
+            const realDb = getDb();
+            const table: IDbTableSchema = {
+                tableName: 'RaceColumns',
+                primaryKeyName: 'id',
+                uniqueKeys: [],
+                fields: {
+                    id: { type: 'string', maxLength: 20 },
+                    extra: { type: 'text' },
+                },
+                indexes: [],
+            };
+            let filled = false;
+            const fakeDb = Object.assign(
+                (): { columnInfo: () => Promise<Record<string, unknown>> } => ({
+                    columnInfo: async () => (filled ? { id: {}, extra: {} } : { id: {} }),
+                }),
+                {
+                    schema: {
+                        hasTable: jest.fn().mockResolvedValue(true),
+                        alterTable: jest.fn().mockImplementation(async () => {
+                            filled = true;
+                            throw new Error('duplicate column name: extra');
+                        }),
+                    },
+                },
+            );
+            (adapter as unknown as { db?: unknown }).db = fakeDb;
+            try {
+                expect(await adapter.ensureSchema([table])).toBe(true);
+                expect(fakeDb.schema.alterTable).toHaveBeenCalled();
+            } finally {
+                (adapter as unknown as { db?: unknown }).db = realDb;
+            }
+        });
+
         it('пустой список таблиц — true без запросов', async () => {
             expect(await adapter.ensureSchema([])).toBe(true);
+        });
+
+        it('смена адаптера: destroy старого не стирает databaseInfo нового', async () => {
+            const first = new KnexAdapter();
+            first.init(mockAppContext);
+            await first.connect();
+            const oldInfo = mockAppContext.database.databaseInfo as { connection?: unknown };
+
+            const second = new KnexAdapter();
+            second.init(mockAppContext);
+            await second.connect();
+            const newInfo = mockAppContext.database.databaseInfo as { connection?: unknown };
+
+            await first.destroy();
+            expect(oldInfo.connection).toBeUndefined();
+            expect(newInfo.connection).toBeDefined();
+            await second.destroy();
         });
 
         it('без подключения и при ошибке DDL возвращает false и пишет в лог', async () => {

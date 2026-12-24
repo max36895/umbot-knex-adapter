@@ -85,6 +85,53 @@ const SUPPORTED_OPERATORS = [
 type TOperator = (typeof SUPPORTED_OPERATORS)[number];
 
 /**
+ * Признак того, что таблицу уже создал параллельный инстанс.
+ * @param error Ошибка DDL
+ * @returns true для «таблица уже существует» PostgreSQL, MySQL, SQLite и MSSQL
+ */
+function isTableExistsError(error: unknown): boolean {
+    if (typeof error !== 'object' || error === null) {
+        return false;
+    }
+    const candidate = error as { code?: unknown; errno?: unknown; number?: unknown };
+    if (candidate.code === '42P07' || candidate.code === 'ER_TABLE_EXISTS_ERROR') {
+        return true;
+    }
+    if (candidate.errno === 1050 || candidate.number === 2714) {
+        return true;
+    }
+    const message = (error as { message?: unknown }).message;
+    return typeof message === 'string' && /table .*already exists/i.test(message);
+}
+
+/**
+ * Признак нарушения уникальности ключа: занятый ключ — не сбой вставки,
+ * базовый `save()` перечитает запись и обновит её.
+ * @param error Ошибка драйвера
+ * @returns true для ошибок уникального ключа PostgreSQL, MySQL, SQLite и MSSQL
+ */
+function isDuplicateKeyError(error: unknown): boolean {
+    if (typeof error !== 'object' || error === null) {
+        return false;
+    }
+    const candidate = error as { code?: unknown; errno?: unknown; number?: unknown };
+    const code = typeof candidate.code === 'string' ? candidate.code : '';
+    if (
+        code === '23505' ||
+        code === 'ER_DUP_ENTRY' ||
+        code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+        code === 'SQLITE_CONSTRAINT_PRIMARYKEY'
+    ) {
+        return true;
+    }
+    const message = (error as { message?: unknown }).message;
+    if (code === 'SQLITE_CONSTRAINT' && typeof message === 'string') {
+        return /UNIQUE constraint failed|PRIMARY KEY/i.test(message);
+    }
+    return candidate.errno === 1062 || candidate.number === 2627 || candidate.number === 2601;
+}
+
+/**
  * Ключи, через которые можно добраться до прототипа. В имени колонки их быть не может,
  * а их появление означает попытку прототипной инъекции — такой запрос отклоняется.
  */
@@ -156,7 +203,7 @@ export class KnexAdapter extends BaseDbAdapter<IKnexDbInfo> {
             }
 
             this.db = db;
-            const databaseInfo = (this._appContext.database.databaseInfo ??= {} as IKnexDbInfo);
+            const databaseInfo = (this.databaseInfo ??= {} as IKnexDbInfo);
             databaseInfo.connection = db;
             databaseInfo.config = config;
 
@@ -418,19 +465,23 @@ export class KnexAdapter extends BaseDbAdapter<IKnexDbInfo> {
 
     public async _insert(insertData: IQuery): Promise<boolean> {
         if (!this.db) {
-            return false;
+            return this.insertFailed(insertData);
         }
         try {
             const data = this.#withoutUndefined(this.validate(insertData, insertData.data));
             if (!Object.keys(data).length) {
                 this._saveLog('Попытка выполнить INSERT без данных. Операция отменена.');
-                return false;
+                return this.insertFailed(insertData);
             }
             await this.db(insertData.tableName).insert(data);
             return true;
         } catch (error) {
+            if (isDuplicateKeyError(error)) {
+                this._saveLog('Запись с таким ключом уже есть — вставка отклонена.');
+                return false;
+            }
             this._saveLog('Ошибка при выполнении INSERT', error as Error);
-            return false;
+            return this.insertFailed(insertData);
         }
     }
 
@@ -573,6 +624,9 @@ export class KnexAdapter extends BaseDbAdapter<IKnexDbInfo> {
 
     /**
      * Создаёт таблицу или добавляет в существующую недостающие колонки.
+     *
+     * Устойчив к параллельному старту инстансов: если DDL упал из-за того, что
+     * таблицу или колонки уже создал соседний процесс, состояние проверяется заново.
      * @param db Инстанс Knex
      * @param table Описание таблицы
      */
@@ -585,31 +639,52 @@ export class KnexAdapter extends BaseDbAdapter<IKnexDbInfo> {
                 : builder.string(name, field?.maxLength ?? 255);
         };
         if (!(await db.schema.hasTable(table.tableName))) {
-            await db.schema.createTable(table.tableName, (builder) => {
-                for (const name of Object.keys(table.fields)) {
-                    const column = addColumn(builder, name);
-                    if (key.includes(name)) {
-                        column.notNullable();
+            try {
+                await db.schema.createTable(table.tableName, (builder) => {
+                    for (const name of Object.keys(table.fields)) {
+                        const column = addColumn(builder, name);
+                        if (key.includes(name)) {
+                            column.notNullable();
+                        }
                     }
-                }
-                builder.primary(key);
-                for (const fields of table.indexes) {
-                    // Индекс по началу первичного ключа дублировал бы сам ключ
-                    if (!fields.every((field, i) => key[i] === field)) {
-                        builder.index([...fields], `umbot_${table.tableName}_${fields.join('_')}`);
+                    builder.primary(key);
+                    for (const fields of table.indexes) {
+                        // Индекс по началу первичного ключа дублировал бы сам ключ
+                        if (!fields.every((field, i) => key[i] === field)) {
+                            builder.index(
+                                [...fields],
+                                `umbot_${table.tableName}_${fields.join('_')}`,
+                            );
+                        }
                     }
+                });
+                return;
+            } catch (error) {
+                // Другой инстанс успел создать таблицу между hasTable() и createTable().
+                if (!isTableExistsError(error)) {
+                    throw error;
                 }
-            });
-            return;
+            }
         }
         const existing = await db(table.tableName).columnInfo();
         const missing = Object.keys(table.fields).filter((name) => !(name in existing));
-        if (missing.length) {
+        if (!missing.length) {
+            return;
+        }
+        try {
             await db.schema.alterTable(table.tableName, (builder) => {
                 for (const name of missing) {
                     addColumn(builder, name);
                 }
             });
+        } catch (error) {
+            // Соседний инстанс мог добавить те же колонки: если их теперь хватает — готово.
+            const current = await db(table.tableName)
+                .columnInfo()
+                .catch(() => null);
+            if (!current || Object.keys(table.fields).some((name) => !(name in current))) {
+                throw error;
+            }
         }
     }
 
@@ -632,7 +707,7 @@ export class KnexAdapter extends BaseDbAdapter<IKnexDbInfo> {
     async #destroyPool(): Promise<void> {
         const db = this.db;
         this.db = undefined;
-        const databaseInfo = this._appContext?.database?.databaseInfo;
+        const databaseInfo = this.databaseInfo;
         if (databaseInfo) {
             // Иначе в контексте остаётся ссылка на уничтоженный пул, и внешний код
             // (`databaseInfo.connection`) получает уже закрытое подключение.

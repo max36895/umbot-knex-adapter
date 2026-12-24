@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/umbot-knex-adapter.svg)](https://www.npmjs.com/package/umbot-knex-adapter)
 [![npm downloads](https://img.shields.io/npm/dm/umbot-knex-adapter.svg)](https://www.npmjs.com/package/umbot-knex-adapter)
 [![license](https://img.shields.io/npm/l/umbot-knex-adapter.svg)](https://github.com/max36895/umbot-knex-adapter/blob/main/LICENSE.md)
-[![umbot](https://img.shields.io/badge/umbot-adapter-blue)](https://github.com/max36895/universal_bot-ts)
+[![umbot ^3.2](https://img.shields.io/badge/umbot-%5E3.2-blue)](https://www.npmjs.com/package/umbot)
 
 > A robust, type-safe Knex.js database adapter for the [umbot](https://github.com/max36895/universal_bot-ts) framework.
 
@@ -24,7 +24,7 @@ core framework with unnecessary SQL dependencies.
 
 ## 📋 Requirements
 
-- Node.js `>= 20.19.0`
+- Node.js `>= 20.20.2`
 - `umbot >= 3.2.0` (peer dependency; `IDbTableSchema.ttl` and `DocumentTokens` appeared in 3.2.0).
   Supports `DocumentTokens`, `IDbTableSchema.ttl` and the lazily created `MessageHistory`.
 - `knex ^3.1.0` (peer dependency) + a driver for your database
@@ -219,7 +219,7 @@ for (const table of ['ImageTokens', 'SoundTokens']) {
     const key = table === 'ImageTokens' ? 'imageToken' : 'soundToken';
     await knex.schema.createTable(table, (t) => {
         t.string(key, 150).primary();
-        t.string('path', 150);
+        t.text('path');
         t.string('platform');
         t.index(['platform', 'path'], `umbot_${table}_platform_path`);
     });
@@ -234,6 +234,20 @@ await knex.schema.createTable('DocumentTokens', (t) => {
 
 When migrations own the schema, schedule the cleanup yourself (`DELETE FROM "DocumentTokens" WHERE "expiresAt" < ?`)
 or let `ensureSchema` do it.
+
+### Upgrading from 1.1.x
+
+In umbot 3.2 `ImageTokens.path` and `SoundTokens.path` are not limited to 150 characters any more (`text`).
+`ensureSchema` adds missing columns but does not change existing ones, so a table created earlier keeps `VARCHAR(150)`.
+If paths can be longer, widen the column with a migration, for example in PostgreSQL:
+
+```sql
+ALTER TABLE "ImageTokens" ALTER COLUMN "path" TYPE TEXT;
+ALTER TABLE "SoundTokens" ALTER COLUMN "path" TYPE TEXT;
+```
+
+In MySQL / MariaDB use `MODIFY path TEXT`; SQLite cannot alter a column type in place — recreate the table in a
+migration. New installations get `TEXT` columns from `ensureSchema`.
 
 ### Upgrading from 1.0.x
 
@@ -261,6 +275,9 @@ start and copy the rows over.
 - `UPDATE` / `DELETE` with an empty `WHERE` are rejected (returns `false`, logs an error).
 - `_select` returns `{ status: false }` when nothing was found — `status: true` always means there is data,
   as required by the umbot external-adapter contract.
+- A duplicate primary key in `_insert` returns `false` without overwriting the row, so the framework's `save()`
+  re-reads the row and updates it. Other insert failures are reported through `insertFailed()`, which stops
+  `save()` without a pointless re-read.
 - Nested / `$or` conditions are not supported: use `model.query()` for complex SQL.
 - `escapeString()` returns the value as-is: Knex passes every value as a binding, so doubling quotes would
   corrupt the stored text instead of protecting anything.

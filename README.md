@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/umbot-knex-adapter.svg)](https://www.npmjs.com/package/umbot-knex-adapter)
 [![npm downloads](https://img.shields.io/npm/dm/umbot-knex-adapter.svg)](https://www.npmjs.com/package/umbot-knex-adapter)
 [![license](https://img.shields.io/npm/l/umbot-knex-adapter.svg)](https://github.com/max36895/umbot-knex-adapter/blob/main/LICENSE.md)
-[![umbot](https://img.shields.io/badge/umbot-adapter-blue)](https://github.com/max36895/universal_bot-ts)
+[![umbot ^3.2](https://img.shields.io/badge/umbot-%5E3.2-blue)](https://www.npmjs.com/package/umbot)
 
 > A robust, type-safe Knex.js database adapter for the [umbot](https://github.com/max36895/universal_bot-ts) framework.
 
@@ -19,13 +19,14 @@ core framework with unnecessary SQL dependencies.
 - 🔄 **Connection Pooling:** Built-in, configurable connection pooling for high-load bots.
 - 🛡️ **Safe Queries:** `UPDATE` / `DELETE` without a `WHERE` clause are rejected; all values are passed as Knex
   bindings (no string concatenation).
-- 🤖 **Umbot Native:** Implements the `BaseDbAdapter` contract, so `UsersData`, `ImageTokens`, `SoundTokens` and any
-  custom `Model` work out of the box.
+- 🤖 **Umbot Native:** Implements the `BaseDbAdapter` contract, so `UsersData`, `ImageTokens`, `SoundTokens`,
+  `DocumentTokens` (umbot 3.2) and any custom `Model` work out of the box.
 
 ## 📋 Requirements
 
-- Node.js `>= 20.19.0`
-- `umbot >= 3.1.4` (peer dependency; from this version umbot asks the adapter to create its tables)
+- Node.js `>= 20.20.2`
+- `umbot >= 3.2.0` (peer dependency; `IDbTableSchema.ttl` and `DocumentTokens` appeared in 3.2.0).
+  Supports `DocumentTokens`, `IDbTableSchema.ttl` and the lazily created `MessageHistory`.
 - `knex ^3.1.0` (peer dependency) + a driver for your database
 
 ## 📦 Installation
@@ -183,13 +184,23 @@ const db = (ctx.appContext.database.databaseInfo as IKnexDbInfo).connection;
 You do not need to create tables by hand. After connecting, umbot calls `ensureSchema()` before the first query,
 and the adapter creates whatever is missing:
 
-| Table         | Primary key          | Index                             |
-| ------------- | -------------------- | --------------------------------- |
-| `UsersData`   | `(userId, platform)` | —                                 |
-| `ImageTokens` | `imageToken`         | `umbot_ImageTokens_platform_path` |
-| `SoundTokens` | `soundToken`         | `umbot_SoundTokens_platform_path` |
+| Table            | Primary key          | Index                             | Notes                                      |
+| ---------------- | -------------------- | --------------------------------- | ------------------------------------------ |
+| `UsersData`      | `(userId, platform)` | —                                 | —                                          |
+| `ImageTokens`    | `imageToken`         | `umbot_ImageTokens_platform_path` | —                                          |
+| `SoundTokens`    | `soundToken`         | `umbot_SoundTokens_platform_path` | —                                          |
+| `DocumentTokens` | `id`                 | —                                 | Expired rows are deleted in `ensureSchema` |
 
 The key of `UsersData` is `userId` **plus** `platform`: a Telegram user 42 and a VK user 42 are different people.
+
+`DocumentTokens` caches uploaded documents for `sendDocument()` (umbot 3.2). Its schema declares
+`ttl: { field: 'expiresAt', seconds: 0 }`: on every `ensureSchema()` call the adapter deletes rows whose `expiresAt`
+(ISO string) is in the past, because SQL databases have no TTL index. The same applies to any application table
+described through `IDbTableSchema.ttl`; a failed cleanup is logged and does not fail the schema preparation.
+
+`MessageHistory` (umbot 3.2 message history) is not part of `DB_TABLES_SCHEMA`. `DbMessageHistoryStore` creates it
+lazily through `ensureSchema([MESSAGE_HISTORY_TABLE])` on the first message, and the adapter handles that call like
+any other table definition.
 
 If a table already exists, only the missing columns are added — the primary key and indexes are left as they are, so
 your migrations stay in control. Set `options.ensureSchema: false` if migrations own the schema or the database user
@@ -208,12 +219,35 @@ for (const table of ['ImageTokens', 'SoundTokens']) {
     const key = table === 'ImageTokens' ? 'imageToken' : 'soundToken';
     await knex.schema.createTable(table, (t) => {
         t.string(key, 150).primary();
-        t.string('path', 150);
+        t.text('path');
         t.string('platform');
         t.index(['platform', 'path'], `umbot_${table}_platform_path`);
     });
 }
+
+await knex.schema.createTable('DocumentTokens', (t) => {
+    t.string('id', 150).primary();
+    t.string('token', 150);
+    t.string('expiresAt', 40);
+});
 ```
+
+When migrations own the schema, schedule the cleanup yourself (`DELETE FROM "DocumentTokens" WHERE "expiresAt" < ?`)
+or let `ensureSchema` do it.
+
+### Upgrading from 1.1.x
+
+In umbot 3.2 `ImageTokens.path` and `SoundTokens.path` are not limited to 150 characters any more (`text`).
+`ensureSchema` adds missing columns but does not change existing ones, so a table created earlier keeps `VARCHAR(150)`.
+If paths can be longer, widen the column with a migration, for example in PostgreSQL:
+
+```sql
+ALTER TABLE "ImageTokens" ALTER COLUMN "path" TYPE TEXT;
+ALTER TABLE "SoundTokens" ALTER COLUMN "path" TYPE TEXT;
+```
+
+In MySQL / MariaDB use `MODIFY path TEXT`; SQLite cannot alter a column type in place — recreate the table in a
+migration. New installations get `TEXT` columns from `ensureSchema`.
 
 ### Upgrading from 1.0.x
 
@@ -241,6 +275,9 @@ start and copy the rows over.
 - `UPDATE` / `DELETE` with an empty `WHERE` are rejected (returns `false`, logs an error).
 - `_select` returns `{ status: false }` when nothing was found — `status: true` always means there is data,
   as required by the umbot external-adapter contract.
+- A duplicate primary key in `_insert` returns `false` without overwriting the row, so the framework's `save()`
+  re-reads the row and updates it. Other insert failures are reported through `insertFailed()`, which stops
+  `save()` without a pointless re-read.
 - Nested / `$or` conditions are not supported: use `model.query()` for complex SQL.
 - `escapeString()` returns the value as-is: Knex passes every value as a binding, so doubling quotes would
   corrupt the stored text instead of protecting anything.
